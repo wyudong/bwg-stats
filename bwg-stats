@@ -1,0 +1,104 @@
+#!/usr/bin/env node
+'use strict'
+
+const { readFileSync } = require('node:fs')
+const { parseEnv } = require('node:util')
+
+const usage = 'Usage: bwg-stats [-d | --day | -w | --week | -m | --month] (default: --week)'
+const modes = new Map([
+  ['-d', 1], ['--day', 1], ['-w', 7], ['--week', 7], ['-m', 30], ['--month', 30]
+])
+
+function credentials(env = process.env) {
+  let file = {}
+  if (env.BWG_VEID === undefined || env.BWG_API_KEY === undefined) {
+    try {
+      file = parseEnv(readFileSync('.env', 'utf8'))
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw new Error('Cannot read local .env')
+    }
+  }
+  const veid = env.BWG_VEID ?? file.BWG_VEID
+  const api_key = env.BWG_API_KEY ?? file.BWG_API_KEY
+  if (!veid || !api_key) throw new Error('Set BWG_VEID and BWG_API_KEY in the environment or local .env')
+  return { veid, api_key }
+}
+
+async function fetchUsage(auth) {
+  const url = 'https://api.64clouds.com/v1/getRawUsageStats?' + new URLSearchParams(auth)
+  // The request URL contains credentials. Never propagate transport errors or response bodies.
+  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(20000) })
+    .catch(() => { throw new Error('Could not reach BandwagonHost. Check your connection.') })
+  if (!response.ok) throw new Error('BandwagonHost returned HTTP ' + response.status)
+  const result = await response.json().catch(() => null)
+  if (Number(result?.error) !== 0 || !Array.isArray(result?.data))
+    throw new Error('BandwagonHost request failed. Check your credentials and API access.')
+  return result.data
+}
+
+function buckets(data, days, now) {
+  const step = days === 1 ? 3600 : 86400
+  const start = now - days * 86400
+  const rows = new Map()
+  for (const sample of data) {
+    const time = Number(sample.timestamp)
+    if (!(time >= start && time < now)) continue
+    const key = start + Math.floor((time - start) / step) * step
+    const incoming = Number(sample.network_in_bytes)
+    const outgoing = Number(sample.network_out_bytes)
+    if (![incoming, outgoing].every(n => Number.isSafeInteger(n) && n >= 0))
+      throw new Error('Invalid traffic sample from BandwagonHost')
+    const row = rows.get(key) ?? { start: key, bytes: 0 }
+    row.bytes += incoming + outgoing
+    rows.set(key, row)
+  }
+  return [...rows.values()].sort((a, b) => a.start - b.start)
+}
+
+function size(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let i = 0
+  while (bytes >= 1000 && i < units.length - 1) {
+    bytes /= 1000
+    i++
+  }
+  return bytes.toFixed(i ? 2 : 0) + ' ' + units[i]
+}
+
+function chart(data, days, now) {
+  const rows = buckets(data, days, now)
+  const period = days === 1 ? '24 hours' : days + ' days'
+  if (!rows.length) return 'No traffic samples available for the last ' + period + '.'
+  const width = Math.max(1, Math.min(40, (process.stdout.columns || 80) - 27))
+  const peak = Math.max(1, ...rows.map(r => r.bytes))
+  const lines = [
+    'BandwagonHost · Last ' + period + ' · In + Out',
+    'Start (local)  Traffic'
+  ]
+  for (const row of rows) {
+    const d = new Date(row.start * 1000)
+    const label = d.toLocaleString('sv-SE').slice(5, 16)
+    const length = row.bytes ? Math.max(1, Math.round(row.bytes / peak * width)) : 0
+    lines.push(label + '    ' + '▆'.repeat(length).padEnd(width) +
+      size(row.bytes).padStart(12))
+  }
+  lines.push('Total: ' + size(rows.reduce((sum, row) => sum + row.bytes, 0)))
+  return lines.join('\n')
+}
+
+async function main(args) {
+  if (args.length === 1 && ['-h', '--help'].includes(args[0])) return console.log(usage)
+  const days = modes.get(args[0] ?? '--week')
+  if (!days || args.length > 1) throw new Error(usage)
+  const data = await fetchUsage(credentials())
+  console.log(chart(data, days, Math.floor(Date.now() / 1000)))
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error('bwg-stats: ' + error.message)
+    process.exitCode = 1
+  })
+}
+
+module.exports = { buckets, chart, credentials, fetchUsage, main }
